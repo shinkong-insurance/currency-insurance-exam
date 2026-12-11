@@ -98,6 +98,16 @@
   .tip { color: var(--muted); font-size: 12px; margin-top: 4px; }
   .progress-bar { background: var(--card2); border-radius: 99px; height: 6px; overflow: hidden; }
   .progress-fill { height: 100%; border-radius: 99px; background: var(--primary); transition: width .3s; }
+  .unit-summary { display:flex; flex-wrap:wrap; gap:8px; padding:12px 16px; }
+  .unit-chip { background: var(--card2); border:1px solid var(--border); border-radius:99px; padding:4px 12px; font-size:12.5px; color: var(--muted); }
+  .unit-chip b { color: var(--text); margin-left:4px; }
+  .unit-detail-row details { margin: 4px 0; }
+  details.unit-region summary { cursor:pointer; color: var(--muted); font-size: 12.5px; padding: 4px 0; }
+  details.unit-region .unit-list { display:flex; flex-wrap:wrap; gap:6px; padding:6px 0 10px; }
+  .unit-pill { border:1px solid var(--border); border-radius:6px; padding:2px 8px; font-size:12px; }
+  .unit-pill.zero { opacity:.45; }
+  .unit-raw { display:block; color: var(--muted); font-size: 11px; }
+  select.unit-pick { background: var(--card2); border:1px solid var(--border); color: var(--text); border-radius:6px; padding:5px 8px; font-size:12.5px; max-width: 240px; }
   @media(max-width:600px){ .hide-sm { display:none; } th.hide-sm { display:none; } td.hide-sm { display:none; } .form-row-2 { grid-template-columns: 1fr; } }
 </style>
 </head>
@@ -161,17 +171,26 @@
 
       <div class="panel">
         <div class="panel-header">
-          <h2>依單位分組</h2>
+          <h2>單位分布 <span style="color:var(--muted);font-size:12px;font-weight:400">（依標準單位清單：3 部室／26 區部／199 單位）</span></h2>
+        </div>
+        <div id="unit-summary" class="unit-summary"></div>
+        <div style="overflow-x:auto">
+          <table>
+            <thead><tr><th>部室</th><th>區部</th><th>學員數</th><th>有學員的單位</th><th>單位涵蓋率</th></tr></thead>
+            <tbody id="unit-breakdown-tbody"></tbody>
+          </table>
+        </div>
+        <div id="unit-detail" style="padding:8px 16px 16px"></div>
+      </div>
+
+      <div class="panel" id="unit-review-panel">
+        <div class="panel-header">
+          <h2>待確認單位 <span style="color:var(--muted);font-size:12px;font-weight:400">（自動對應不到通訊處的填寫內容；指定一次，同樣寫法的學員一起更新）</span></h2>
         </div>
         <div style="overflow-x:auto">
           <table>
-            <thead>
-              <tr>
-                <th>單位</th>
-                <th>學員數</th>
-              </tr>
-            </thead>
-            <tbody id="unit-breakdown-tbody"></tbody>
+            <thead><tr><th>學員填寫的單位</th><th>人數</th><th>目前判斷</th><th>指定為</th><th></th></tr></thead>
+            <tbody id="unit-review-tbody"></tbody>
           </table>
         </div>
       </div>
@@ -509,7 +528,11 @@ async function loadUsers() {
     return;
   }
   allStudents = data || [];
-  updateUserStats(); renderTable(); renderUnitBreakdown();
+  if (!unitsRef.length) {
+    const { data: u } = await sb.from('units_ref').select('*').order('ord');
+    unitsRef = u || [];
+  }
+  updateUserStats(); renderTable(); renderUnitBreakdown(); renderUnitReview();
 }
 
 function updateUserStats() {
@@ -527,34 +550,98 @@ function updateUserStats() {
   }).length;
 }
 
+let unitsRef = [];
+const MATCH_LABEL = { unit: '已對到通訊處', region: '只對到區部', dept: '只對到部室', internal: '內勤', none: '對不到', manual: '已手動指定' };
+const NON_FIELD = ['內勤', '專銷', '多元通路'];
+function el(tag, text, cls) { const e = document.createElement(tag); if (text != null) e.textContent = text; if (cls) e.className = cls; return e; }
+
 function renderUnitBreakdown() {
-  const counts = {};
-  allStudents.forEach(s => {
-    const unit = s.unit_name || '未填寫';
-    counts[unit] = (counts[unit] || 0) + 1;
-  });
-  const entries = Object.entries(counts).sort((a, b) => b[1] - a[1]);
+  const field = allStudents.filter(s => s.channel === '外勤');
+  const summary = document.getElementById('unit-summary');
+  const chips = [['外勤', field.length]].concat(NON_FIELD.map(c => [c, allStudents.filter(s => s.channel === c).length]))
+    .concat([['未分類', allStudents.filter(s => !s.channel).length]]);
+  const unitCount = new Set(field.filter(s => s.unit_std).map(s => s.unit_std)).size;
+  summary.replaceChildren(...chips.map(([k, v]) => { const c = el('span', k, 'unit-chip'); c.appendChild(el('b', v)); return c; }),
+    (() => { const c = el('span', '有學員的單位', 'unit-chip'); c.appendChild(el('b', unitCount + ' / ' + (unitsRef.length || 199))); return c; })());
+
   const tbody = document.getElementById('unit-breakdown-tbody');
-  if (!entries.length) {
-    const emptyRow = document.createElement('tr');
-    emptyRow.className = 'empty-row';
-    const emptyCell = document.createElement('td');
-    emptyCell.setAttribute('colspan', '2');
-    emptyCell.textContent = '尚無資料';
-    emptyRow.appendChild(emptyCell);
-    tbody.replaceChildren(emptyRow);
-    return;
-  }
-  const rows = entries.map(([unit, count]) => {
+  const detail = document.getElementById('unit-detail');
+  if (!unitsRef.length) { tbody.replaceChildren(); detail.replaceChildren(el('div', '標準單位清單未載入')); return; }
+  const regions = [];
+  unitsRef.forEach(u => { let r = regions.find(x => x.region === u.region); if (!r) regions.push(r = { dept: u.dept, region: u.region, units: [] }); r.units.push(u.unit); });
+  const rows = []; const details = [];
+  let lastDept = null;
+  regions.forEach(r => {
+    const inRegion = field.filter(s => s.region === r.region);
+    const perUnit = r.units.map(u => [u, inRegion.filter(s => s.unit_std === u).length]);
+    const covered = perUnit.filter(([, n]) => n > 0).length;
     const tr = document.createElement('tr');
-    const tdUnit = document.createElement('td');
-    tdUnit.textContent = unit;
-    const tdCount = document.createElement('td');
-    tdCount.textContent = count;
-    tr.append(tdUnit, tdCount);
-    return tr;
+    tr.append(el('td', r.dept === lastDept ? '' : r.dept), el('td', r.region), el('td', inRegion.length),
+      el('td', covered + ' / ' + r.units.length));
+    const tdBar = document.createElement('td');
+    const bar = el('div', null, 'progress-bar'); const fill = el('div', null, 'progress-fill');
+    fill.style.width = Math.round(covered / r.units.length * 100) + '%'; bar.appendChild(fill);
+    tdBar.append(bar); tr.append(tdBar);
+    rows.push(tr); lastDept = r.dept;
+    const d = el('details', null, 'unit-region');
+    const regionOnly = inRegion.filter(s => !s.unit_std).length;
+    d.appendChild(el('summary', r.dept + '／' + r.region + '：' + inRegion.length + ' 人' + (regionOnly ? '（其中 ' + regionOnly + ' 人只知道區部）' : '')));
+    const list = el('div', null, 'unit-list');
+    perUnit.forEach(([u, n]) => list.appendChild(el('span', u.replace('通訊處', '') + ' ' + n, 'unit-pill' + (n ? '' : ' zero'))));
+    d.appendChild(list); details.push(d);
   });
   tbody.replaceChildren(...rows);
+  const deptOnly = field.filter(s => !s.region).length;
+  if (deptOnly) details.push(el('div', '另有 ' + deptOnly + ' 位外勤只知道部室。', 'unit-raw'));
+  detail.replaceChildren(...details);
+}
+
+function renderUnitReview() {
+  const groups = {};
+  allStudents.filter(s => !['unit', 'manual'].includes(s.unit_match)).forEach(s => {
+    const k = s.unit_name || '';
+    (groups[k] = groups[k] || { text: k, n: 0, match: s.unit_match, region: s.region, dept: s.dept }).n++;
+  });
+  const list = Object.values(groups).sort((a, b) => b.n - a.n);
+  const tbody = document.getElementById('unit-review-tbody');
+  if (!list.length) { const tr = el('tr', null, 'empty-row'); const td = el('td', '全部學員都已對到標準單位 👍'); td.setAttribute('colspan', '5'); tr.appendChild(td); tbody.replaceChildren(tr); return; }
+  tbody.replaceChildren(...list.map(g => {
+    const tr = document.createElement('tr');
+    tr.append(el('td', g.text || '（空白）'), el('td', g.n),
+      el('td', (MATCH_LABEL[g.match] || '未判斷') + (g.region ? '：' + g.region : g.dept ? '：' + g.dept : '')));
+    const sel = el('select', null, 'unit-pick');
+    sel.appendChild(new Option('— 選擇標準單位或身分別 —', ''));
+    const og0 = document.createElement('optgroup'); og0.label = '外勤以外';
+    NON_FIELD.forEach(c => og0.appendChild(new Option(c, 'ch:' + c))); sel.appendChild(og0);
+    let og = null, cur = null;
+    unitsRef.forEach(u => {
+      if (u.region !== cur) { og = document.createElement('optgroup'); og.label = u.dept + '／' + u.region; sel.appendChild(og); cur = u.region; }
+      og.appendChild(new Option(u.unit, 'u:' + u.unit));
+    });
+    const tdSel = document.createElement('td'); tdSel.appendChild(sel);
+    const btn = el('button', '套用', 'btn btn-primary btn-sm');
+    btn.onclick = () => applyUnitMapping(g.text, sel.value, btn);
+    const tdBtn = document.createElement('td'); tdBtn.appendChild(btn);
+    tr.append(tdSel, tdBtn);
+    return tr;
+  }));
+}
+
+async function applyUnitMapping(text, value, btn) {
+  if (!value) { alert('請先選擇標準單位或身分別'); return; }
+  let patch;
+  if (value.startsWith('u:')) {
+    const u = unitsRef.find(x => x.unit === value.slice(2));
+    patch = { unit_std: u.unit, region: u.region, dept: u.dept, channel: '外勤', unit_match: 'manual' };
+  } else {
+    patch = { unit_std: null, region: null, dept: null, channel: value.slice(3), unit_match: 'manual' };
+  }
+  btn.disabled = true; btn.textContent = '更新中…';
+  let q = sb.from('students').update(patch);
+  q = text ? q.eq('unit_name', text) : q.is('unit_name', null);
+  const { error } = await q;
+  if (error) { alert('更新失敗：' + error.message); btn.disabled = false; btn.textContent = '套用'; return; }
+  await loadUsers();
 }
 
 function renderTable() {
@@ -563,6 +650,9 @@ function renderTable() {
     u.name?.toLowerCase().includes(q) ||
     u.region?.toLowerCase().includes(q) ||
     u.unit_name?.toLowerCase().includes(q) ||
+    u.unit_std?.toLowerCase().includes(q) ||
+    u.dept?.toLowerCase().includes(q) ||
+    u.channel?.toLowerCase().includes(q) ||
     u.employee_id?.toLowerCase().includes(q) ||
     u.email?.toLowerCase().includes(q) ||
     u.batch_name?.toLowerCase().includes(q)
@@ -606,7 +696,13 @@ function renderTable() {
     // 單位
     const tdUnit = document.createElement('td');
     tdUnit.className = 'hide-sm';
-    tdUnit.textContent = u.unit_name || '—';
+    if (u.unit_std || (u.channel && u.channel !== '外勤')) {
+      tdUnit.textContent = u.unit_std || u.channel;
+      if (u.unit_name && u.unit_name !== u.unit_std) tdUnit.appendChild(el('span', '填：' + u.unit_name, 'unit-raw'));
+    } else {
+      tdUnit.textContent = u.unit_name || '—';
+      if (u.unit_name) tdUnit.appendChild(el('span', MATCH_LABEL[u.unit_match] || '', 'unit-raw'));
+    }
 
     // 姓名
     const tdName = document.createElement('td');
