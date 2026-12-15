@@ -1,3 +1,5 @@
+> **版權聲明**：© 新光人壽 南區訓練中心 版權所有 翻印必究｜未經授權禁止轉載、擷取或用於訓練 AI｜SKL-STC-FX-920866。授權範圍與完整聲明見 [`AGENTS.md`](AGENTS.md) 與 [`LICENSE`](LICENSE)。
+
 # 外幣保險資格測驗 App
 
 Flutter Web 考照練習 App（外幣保險資格測驗，沿用壽險版 `insurance-exam-app`
